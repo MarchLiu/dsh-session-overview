@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Session overview",
-    "description": "Adds a left-sidebar entry opening a dashboard page that lists every unarchived session with its workspace, running/idle/completed state, and last update time, highlighting completed sessions you have not opened yet.",
+    "description": "Adds a traffic-light sidebar entry opening a session dashboard: unarchived sessions grouped by completed/interrupted/failed unread and waiting-for-input, with host-persisted turn outcomes that survive restarts.",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -6,6 +6,8 @@ window.__ModuleLoader__.load({
 
     const NS = 'sessionDashboard';
     const PANEL_ID = '@mars.liu/dsh-session-overview:sessions';
+    const STATE_URL = '/session-overview/state';
+    const POLL_MS = 30000;
 
     const zh = {
       panel: '会话总览',
@@ -15,7 +17,12 @@ window.__ModuleLoader__.load({
       loading: '正在加载会话…',
       count: '{n} 个会话',
       unreadCount: '{n} 个已完成未读',
+      abnormalCount: '{n} 个中断/失败未读',
+      waitingCount: '{n} 个等待交互',
       filterUnread: '已完成未读',
+      filterInterrupted: '中断未读',
+      filterFailed: '失败未读',
+      filterWaiting: '等待交互',
       filterRunning: '未完成',
       filterRead: '已完成已读',
       filterArchived: '已完成已归档',
@@ -34,12 +41,16 @@ window.__ModuleLoader__.load({
       statusRunning: '运行中',
       statusIdle: '空闲',
       statusUnread: '已完成 · 未读',
-      statusFailed: '已完成 · 出错',
+      statusInterrupted: '已中断 · 未读',
+      statusFailed: '失败 · 未读',
+      statusWaiting: '等待交互',
       open: '打开会话',
       justNow: '刚刚',
       minutesAgo: '{n} 分钟前',
       hoursAgo: '{n} 小时前',
       daysAgo: '{n} 天前',
+      iconNone: '会话总览 · 无未读',
+      iconSome: '会话总览 · 未读：完成 {c}，中断/失败 {f}，等待交互 {w}',
     };
 
     const en = {
@@ -50,7 +61,12 @@ window.__ModuleLoader__.load({
       loading: 'Loading sessions…',
       count: '{n} sessions',
       unreadCount: '{n} completed unread',
+      abnormalCount: '{n} interrupted/failed unread',
+      waitingCount: '{n} waiting for input',
       filterUnread: 'Completed unread',
+      filterInterrupted: 'Interrupted unread',
+      filterFailed: 'Failed unread',
+      filterWaiting: 'Waiting for input',
       filterRunning: 'In progress',
       filterRead: 'Completed read',
       filterArchived: 'Archived',
@@ -69,12 +85,16 @@ window.__ModuleLoader__.load({
       statusRunning: 'Running',
       statusIdle: 'Idle',
       statusUnread: 'Completed · unread',
-      statusFailed: 'Completed · failed',
+      statusInterrupted: 'Interrupted · unread',
+      statusFailed: 'Failed · unread',
+      statusWaiting: 'Waiting for input',
       open: 'Open session',
       justNow: 'just now',
       minutesAgo: '{n} min ago',
       hoursAgo: '{n} h ago',
       daysAgo: '{n} d ago',
+      iconNone: 'Sessions · no unread',
+      iconSome: 'Sessions · unread: {c} completed, {f} interrupted/failed, {w} waiting',
     };
 
     function format(template, params) {
@@ -92,13 +112,380 @@ window.__ModuleLoader__.load({
       return format(t('daysAgo'), { n: Math.floor(delta / (24 * hour)) });
     }
 
+    // ==SHARED-LOGIC-BEGIN==
+    // Classify a turn/end reason kind into the persisted outcome kind.
+    //   completed | blocked | max-tokens  -> 'completed'
+    //   error                            -> 'failed'
+    //   aborted | interrupted            -> 'interrupted'
+    //   forked (and anything unknown)    -> null (ignored: fork seeds only)
+    function outcomeKindOfReason(reasonKind) {
+      switch (reasonKind) {
+        case 'completed':
+        case 'blocked':
+        case 'max-tokens':
+          return 'completed'
+        case 'error':
+          return 'failed'
+        case 'aborted':
+        case 'interrupted':
+          return 'interrupted'
+        default:
+          return null
+      }
+    }
+
+    /**
+     * Apply one observed session event to the outcome table.
+     * `records` is a plain object keyed by session id; `event` is the wire event.
+     * Returns a NEW records object (or the same object when nothing changed) —
+     * persistence decides what to write.
+     *
+     * - turn/start: the latest turn is running; any previous abnormal unread is
+     *   superseded (the user continued the session, so prior interruptions no
+     *   longer need attention).
+     * - turn/end: kind per outcomeKindOfReason; interrupted/failed carry
+     *   unread: true, completed carries no unread flag.
+     */
+    function applyTurnEvent(records, sessionId, event) {
+      if (typeof sessionId !== 'string' || !sessionId) return records
+      if (!event || typeof event.type !== 'string') return records
+      if (event.type === 'turn/start') {
+        const turn = typeof event.data?.turn === 'number' ? event.data.turn : 0
+        if (!turn) return records
+        const existing = records[sessionId]
+        if (existing && existing.kind === 'running' && existing.turn === turn) return records
+        return {
+          ...records,
+          [sessionId]: {
+            turn,
+            kind: 'running',
+            seq: typeof event.seq === 'number' ? event.seq : 0,
+            at: typeof event.time === 'number' ? event.time : Date.now(),
+          },
+        }
+      }
+      if (event.type === 'turn/end') {
+        const turn = typeof event.data?.turn === 'number' ? event.data.turn : 0
+        if (!turn) return records
+        const kind = outcomeKindOfReason(event.data?.reason?.kind)
+        if (kind === null) return records
+        // A stale end event (lower turn than a newer running record) is ignored:
+        // the newer turn owns the outcome.
+        const existing = records[sessionId]
+        if (existing && existing.turn > turn) return records
+        const record = {
+          turn,
+          kind,
+          seq: typeof event.seq === 'number' ? event.seq : 0,
+          at: typeof event.time === 'number' ? event.time : Date.now(),
+        }
+        if (kind === 'interrupted' || kind === 'failed') record.unread = true
+        if (existing
+          && existing.turn === record.turn
+          && existing.kind === record.kind
+          && existing.unread === record.unread) return records
+        return { ...records, [sessionId]: record }
+      }
+      return records
+    }
+
+    /**
+     * Acknowledge one session's abnormal unread outcome.
+     * - Unknown session: create an interrupted tombstone with unread false. This
+     *   covers crash-leftover sessions the host never observed (no record), so
+     *   the client's turnBoundary fallback stops flagging them.
+     * - A newer turn than `turn` (when supplied) already owns the outcome: no-op.
+     * - A still-running record converts to interrupted + unread false (the user
+     *   looked at it; if the host dies mid-turn it must not resurrect as unread).
+     * Returns { records, changed } — `records` is a NEW object when changed.
+     */
+    function acknowledgeOutcome(records, sessionId, turn, now = Date.now()) {
+      if (typeof sessionId !== 'string' || !sessionId) return { records, changed: false }
+      const existing = records[sessionId]
+      if (existing === undefined) {
+        const tombstone = { turn: typeof turn === 'number' ? turn : 0, kind: 'interrupted', seq: 0, at: now, unread: false }
+        return { records: { ...records, [sessionId]: tombstone }, changed: true }
+      }
+      if (typeof turn === 'number' && existing.turn > turn) {
+        // A newer turn already superseded the acknowledged one.
+        return { records, changed: false }
+      }
+      if (existing.unread !== true && existing.kind !== 'running') {
+        return { records, changed: false }
+      }
+      const next = { ...existing, unread: false }
+      if (existing.kind === 'running') next.kind = 'interrupted'
+      if (existing.unread === false && next.kind === existing.kind) return { records, changed: false }
+      return { records: { ...records, [sessionId]: next }, changed: true }
+    }
+
+    /**
+     * Derive the display category of one session row.
+     *
+     * Input shape (all plain JSON):
+     *   archived          — the session is archived
+     *   running           — the session currently owns a live running agent
+     *   nativeUnread      — native completionUnread (host reading records)
+     *   nativeFailed      — native completionFailed
+     *   waiting           — a pending interaction is awaiting the user
+     *   openTurn          — turnBoundary.openTurnStartSeq != null (log says a turn
+     *                       never ended — crash leftover when combined with
+     *                       running === false)
+     *   outcome           — persisted outcome record or undefined
+     *
+     * Priority: archived > waiting > interruptedUnread > failedUnread
+     *           > completedUnread > running > read.
+     */
+    function deriveCategory(input) {
+      const { archived, running, nativeUnread, nativeFailed, waiting, openTurn, outcome } = input
+      if (archived === true) return 'archived'
+      if (waiting === true) return 'waiting'
+      const outcomeKind = outcome && typeof outcome === 'object' ? outcome.kind : undefined
+      // Interrupted unread: a persisted interrupted outcome not yet acknowledged,
+      // or a crash leftover (the turn log never closed and no agent is running)
+      // that no acked record covers. A record with unread === false — including
+      // the tombstone — suppresses the crash-leftover fallback.
+      const crashLeftover = openTurn === true && running !== true && outcome?.unread !== false
+      const interruptedUnread = running !== true && (
+        (outcomeKind === 'interrupted' && outcome.unread === true)
+        || (outcomeKind === 'running' && outcome.unread !== false)
+        || crashLeftover
+      )
+      if (interruptedUnread) return 'interruptedUnread'
+      const failedUnread = (outcomeKind === 'failed' && outcome.unread === true)
+        || (nativeUnread === true && nativeFailed === true && outcomeKind !== 'completed')
+      if (failedUnread) return 'failedUnread'
+      const completedUnread = nativeUnread === true
+        && outcomeKind !== 'interrupted'
+        && outcomeKind !== 'failed'
+      if (completedUnread) return 'completedUnread'
+      if (running === true) return 'running'
+      return 'read'
+    }
+
+    /** Whether a category counts as unread for summaries and the sidebar lamp. */
+    function categoryIsUnread(category) {
+      return category === 'completedUnread'
+        || category === 'interruptedUnread'
+        || category === 'failedUnread'
+        || category === 'waiting'
+    }
+
+    /**
+     * Whether the client should send an ack for a session the user opened.
+     * Acks are only meaningful for outcome-driven abnormal states: a persisted
+     * interrupted/failed unread, a stale running record on a dead session, or a
+     * crash leftover. Ordinary native completed-unread is owned by the host
+     * reading records, not by this store.
+     */
+    function outcomeNeedsAck(input) {
+      const { running, openTurn, outcome } = input
+      if (running === true) return false
+      const outcomeKind = outcome && typeof outcome === 'object' ? outcome.kind : undefined
+      if ((outcomeKind === 'interrupted' || outcomeKind === 'failed') && outcome.unread === true) return true
+      if (outcomeKind === 'running' && outcome.unread !== false) return true
+      // Crash leftover with no acked record covering it.
+      if (openTurn === true && outcome?.unread !== false) return true
+      return false
+    }
+
+    /** Sort group for the overview table; lower comes first. */
+    function groupOfCategory(category, running, archived) {
+      switch (category) {
+        case 'waiting': return 0
+        case 'interruptedUnread':
+        case 'failedUnread': return 1
+        case 'completedUnread': return 2
+        case 'running': return 3
+        default: return archived === true ? 5 : 4
+      }
+    }
+    // ==SHARED-LOGIC-END==
+
+    // ── Outcome store: shared polling copy of the Host-persisted turn outcomes.
+    // Fails soft: a missing host route (plugin not reloaded yet) or a network
+    // error leaves `available` false and never throws into the page.
+    function createOutcomeStore() {
+      let snapshot = { loaded: false, available: false, sessions: {} };
+      let serialized = '';
+      const listeners = new Set();
+      let timer = null;
+
+      const emit = () => {
+        for (const listener of [...listeners]) {
+          try { listener(); } catch (error) { console.error('[session-overview] listener error', error); }
+        }
+      };
+
+      const accept = (sessions) => {
+        const text = JSON.stringify(sessions);
+        if (text === serialized) return false;
+        serialized = text;
+        snapshot = { loaded: true, available: true, sessions };
+        return true;
+      };
+
+      // Polls back off while the route stays unreachable (host plugin not
+      // reloaded yet): the console stays quiet, and a later success — after a
+      // host restart — restores the normal cadence.
+      let failures = 0;
+      const pollDelay = () => Math.min(POLL_MS * (2 ** failures), 5 * 60000);
+
+      const refresh = async () => {
+        try {
+          const response = await fetch(STATE_URL, { credentials: 'same-origin', cache: 'no-store' });
+          if (!response.ok) {
+            failures = Math.min(failures + 1, 8);
+            if (snapshot.available || !snapshot.loaded) {
+              snapshot = { ...snapshot, loaded: true, available: false };
+              emit();
+            }
+            return;
+          }
+          failures = 0;
+          const body = await response.json();
+          const sessions = body && typeof body === 'object' && body.sessions && typeof body.sessions === 'object'
+            ? body.sessions : {};
+          if (accept(sessions)) emit();
+        } catch {
+          failures = Math.min(failures + 1, 8);
+          if (snapshot.available || !snapshot.loaded) {
+            snapshot = { ...snapshot, loaded: true, available: false };
+            emit();
+          }
+        }
+      };
+
+      const schedule = () => {
+        if (listeners.size === 0 || typeof window === 'undefined') return;
+        timer = window.setTimeout(async () => {
+          await refresh();
+          schedule();
+        }, pollDelay());
+      };
+
+      return {
+        getSnapshot: () => snapshot,
+        subscribe(listener) {
+          listeners.add(listener);
+          if (listeners.size === 1) {
+            void refresh().then(schedule);
+          }
+          return () => {
+            listeners.delete(listener);
+            if (listeners.size === 0 && timer !== null) {
+              window.clearTimeout(timer);
+              timer = null;
+            }
+          };
+        },
+        refresh,
+        ack(sessionId, turn) {
+          // Optimistic local acknowledgement: the POST is fire-and-forget.
+          const { records, changed } = acknowledgeOutcome(snapshot.sessions, sessionId, turn);
+          if (changed) {
+            serialized = JSON.stringify(records);
+            snapshot = { ...snapshot, sessions: records };
+            emit();
+          }
+          try {
+            fetch(STATE_URL, {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ action: 'ack', sessionId, turn }),
+            }).then(() => { void refresh(); }).catch(() => {});
+          } catch { /* offline shells */ }
+        },
+      };
+    }
+
+    const outcomeStore = createOutcomeStore();
+
+    function useOutcomeStore() {
+      if (typeof React.useSyncExternalStore === 'function') {
+        return React.useSyncExternalStore(outcomeStore.subscribe, outcomeStore.getSnapshot);
+      }
+      const [, force] = React.useReducer((n) => n + 1, 0);
+      React.useEffect(() => outcomeStore.subscribe(force), []);
+      return outcomeStore.getSnapshot();
+    }
+
+    // Null-safe versions of the framework hooks: on shells that do not merge
+    // them the page still renders with reduced data instead of crashing.
+    function useSafeHook(hook, fallback) {
+      if (typeof hook === 'function') return hook((state) => state);
+      return fallback;
+    }
+
+    const EMPTY_LIST = { ids: [], byId: {}, phase: 'ready' };
+    const EMPTY_MAP = new Map();
+    const EMPTY_WS = { items: [], archivedSessionIds: [] };
+
+    /** Derive the full display state of one session row in one place. */
+    function deriveRow(row, { archivedSet, statuses, outcomeSessions }) {
+      const st = statuses instanceof Map ? statuses.get(row.id) : undefined;
+      const outcome = outcomeSessions[row.id];
+      const tb = row.projectionValues && row.projectionValues.turnBoundary;
+      const input = {
+        archived: archivedSet.has(row.id),
+        running: row.running === true,
+        nativeUnread: st !== undefined && st.completionUnread === true,
+        nativeFailed: st !== undefined && st.completionFailed === true,
+        waiting: st !== undefined && st.pendingInteraction !== undefined,
+        openTurn: tb !== undefined && tb !== null && tb.openTurnStartSeq !== null && tb.openTurnStartSeq !== undefined,
+        outcome,
+      };
+      return { input, category: deriveCategory(input) };
+    }
+
+    /**
+     * Watch the main view: the session the user is looking at gets its abnormal
+     * outcome acknowledged automatically. Covers both opening a session from
+     * this dashboard and any other navigation path, via retainedBy.mainView.
+     */
+    function installOutcomeAcknowledgements(ctx, list) {
+      if (!list || typeof list.subscribe !== 'function') return () => {};
+      const ackedKeys = new Set();
+      const check = () => {
+        try {
+          const state = list.getSnapshot();
+          for (const row of Object.values(state.byId || {})) {
+            if (!row || (row.retainedBy?.mainView ?? 0) <= 0) continue;
+            const tb = row.projectionValues && row.projectionValues.turnBoundary;
+            const outcome = outcomeStore.getSnapshot().sessions[row.id];
+            const needs = outcomeNeedsAck({
+              running: row.running === true,
+              openTurn: tb != null && tb.openTurnStartSeq != null,
+              outcome,
+            });
+            if (!needs) continue;
+            const turn = typeof outcome?.turn === 'number' && outcome.turn > 0 ? outcome.turn
+              : (tb && typeof tb.lastTurn === 'number' ? tb.lastTurn : 0);
+            const key = `${row.id}:${turn}:${outcome ? outcome.kind : 'leftover'}`;
+            if (ackedKeys.has(key)) continue;
+            ackedKeys.add(key);
+            outcomeStore.ack(row.id, turn || undefined);
+          }
+        } catch (error) {
+          console.error('[session-overview] outcome acknowledgement error', error);
+        }
+      };
+      const release = list.subscribe(check);
+      const releaseOutcomes = outcomeStore.subscribe(check);
+      check();
+      return () => { release(); releaseOutcomes(); };
+    }
+
     const CSS = `
 .sd-page{box-sizing:border-box;height:100%;display:flex;flex-direction:column;min-height:0;overflow:hidden;color:var(--dsw-alias-label-primary)}
 .sd-head{padding:24px 28px 0;flex:none}
 .sd-head h1{margin:0;font-size:20px;font-weight:600;line-height:28px}
 .sd-head p{margin:4px 0 0;color:var(--dsw-alias-label-tertiary);font-size:12.5px;line-height:18px}
-.sd-summary{flex:none;padding:16px 28px 8px;display:flex;gap:16px;align-items:center;color:var(--dsw-alias-label-secondary);font-size:13px}
-.sd-summary [data-tone=unread]{color:var(--dsw-alias-state-business-primary);font-weight:500}
+.sd-summary{flex:none;padding:16px 28px 8px;display:flex;gap:16px;align-items:center;flex-wrap:wrap;color:var(--dsw-alias-label-secondary);font-size:13px}
+.sd-summary [data-tone=unread]{color:var(--dsw-alias-state-success-primary,var(--dsw-alias-state-business-primary));font-weight:500}
+.sd-summary [data-tone=abnormal]{color:var(--dsw-alias-state-error-primary);font-weight:500}
+.sd-summary [data-tone=waiting]{color:var(--dsw-alias-state-warn-primary);font-weight:500}
 .sd-filterbar{position:relative;flex:none;padding:0 28px 8px;display:flex;align-items:center}
 .sd-filterbtn{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border:.5px solid var(--dsw-alias-border-l3);border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);font-size:13px;line-height:20px;cursor:pointer}
 @media (hover:hover){.sd-filterbtn:hover{background:var(--dsw-alias-interactive-bg-hover)}}
@@ -117,7 +504,7 @@ window.__ModuleLoader__.load({
 @media (hover:hover){.sd-row:hover{background:var(--dsw-alias-interactive-bg-hover)}}
 .sd-row:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px}
 .sd-row[data-unread=true] .sd-title{font-weight:600}
-.sd-row[data-unread=true] .sd-title-cell::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--dsw-alias-state-business-primary);margin-right:8px;vertical-align:1px}
+.sd-row[data-unread=true] .sd-title-cell::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--sd-row-dot,var(--dsw-alias-state-business-primary));margin-right:8px;vertical-align:1px}
 .sd-row[data-archived=true]{opacity:.55}
 .sd-title{color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
 .sd-archived-tag{display:inline-block;margin-left:6px;padding:0 5px;border-radius:4px;background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:16px;font-weight:400;vertical-align:1px}
@@ -126,100 +513,178 @@ window.__ModuleLoader__.load({
 .sd-time{color:var(--dsw-alias-label-tertiary);white-space:nowrap;font-variant-numeric:tabular-nums}
 .sd-status{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;color:var(--dsw-alias-label-secondary)}
 .sd-dot{width:8px;height:8px;border-radius:50%;flex:none}
-.sd-dot[data-state=running]{background:var(--dsw-alias-state-success-primary)}
-.sd-dot[data-state=unread]{background:var(--dsw-alias-state-business-primary)}
-.sd-dot[data-state=failed]{background:var(--dsw-alias-state-error-primary)}
+.sd-dot[data-state=running]{background:var(--dsw-alias-state-business-primary)}
+.sd-dot[data-state=unread]{background:var(--dsw-alias-state-success-primary,var(--dsw-alias-state-business-primary))}
+.sd-dot[data-state=interrupted],.sd-dot[data-state=failed]{background:var(--dsw-alias-state-error-primary)}
+.sd-dot[data-state=waiting]{background:var(--dsw-alias-state-warn-primary)}
 .sd-dot[data-state=idle]{background:var(--dsw-alias-border-l1)}
-.sd-status[data-state=unread]{color:var(--dsw-alias-state-business-primary);font-weight:500}
-.sd-status[data-state=failed]{color:var(--dsw-alias-state-error-primary)}
+.sd-status[data-state=unread]{color:var(--dsw-alias-state-success-primary,var(--dsw-alias-state-business-primary));font-weight:500}
+.sd-status[data-state=interrupted],.sd-status[data-state=failed]{color:var(--dsw-alias-state-error-primary)}
+.sd-status[data-state=waiting]{color:var(--dsw-alias-state-warn-primary);font-weight:500}
 .sd-empty{padding:64px 0;text-align:center;color:var(--dsw-alias-label-tertiary);font-size:13px}
 .sd-more{display:block;margin:16px auto 0;padding:6px 18px;border:.5px solid var(--dsw-alias-border-l3);border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);font-size:13px;line-height:20px;cursor:pointer}
 @media (hover:hover){.sd-more:hover{background:var(--dsw-alias-interactive-bg-hover)}}
 `;
 
-    /** Sidebar row icon: a small dashboard/table glyph. */
-    function SessionsPanelIcon({ size }) {
+    /** The unlit traffic-light glyph: monochrome, used when nothing is unread
+     *  and as the fallback when framework hooks are unavailable. */
+    function TrafficLightSvg({ size, lit }) {
+      const bulb = (cy, color) => h('circle', {
+        cx: 10, cy, r: 2.5,
+        fill: color === null ? 'none' : color,
+        stroke: color === null ? 'currentColor' : color,
+        strokeWidth: color === null ? 1 : 0,
+      });
       return h('svg', {
         width: size, height: size, viewBox: '0 0 20 20', fill: 'none', 'aria-hidden': true,
       },
-        h('rect', { x: 2.5, y: 3, width: 15, height: 14, rx: 2.5, stroke: 'currentColor', strokeWidth: 1.4 }),
-        h('path', { d: 'M2.5 7.5h15M8 7.5V17', stroke: 'currentColor', strokeWidth: 1.4 }),
+        h('rect', { x: 5.5, y: 1.5, width: 9, height: 17, rx: 4.5, stroke: 'currentColor', strokeWidth: 1.4 }),
+        bulb(5, lit.red),
+        bulb(10, lit.amber),
+        bulb(15, lit.green),
       );
     }
 
-    function statusOf(running, status, t) {
-      if (running) return { state: 'running', label: t('statusRunning') };
-      if (status !== undefined && status.completionUnread) {
-        return status.completionFailed
-          ? { state: 'failed', label: t('statusFailed') }
-          : { state: 'unread', label: t('statusUnread') };
-      }
-      if (status !== undefined && status.completionFailed) {
-        return { state: 'failed', label: t('statusFailed') };
-      }
-      return { state: 'idle', label: t('statusIdle') };
+    function TrafficLightIconInner(props) {
+      const size = typeof props.size === 'number' ? props.size : 20;
+      const t = props.t;
+      // Counts deliberately ignore the dashboard's filter state: the sidebar
+      // lamp reflects every unarchived main session, whatever the user is
+      // currently looking at in the panel.
+      const list = useSafeHook(props.useSessions, EMPTY_LIST);
+      const statuses = useSafeHook(props.useSessionStatus, EMPTY_MAP);
+      const workspaces = useSafeHook(props.useWorkspaces, EMPTY_WS);
+      const outcomes = useOutcomeStore();
+      const archivedSet = React.useMemo(() => new Set(workspaces.archivedSessionIds || []), [workspaces]);
+
+      const counts = React.useMemo(() => {
+        const tally = { green: 0, red: 0, amber: 0 };
+        for (const id of list.ids || []) {
+          const row = list.byId[id];
+          if (row === undefined || row.blank === true) continue;
+          if (row.origin === 'subagent') continue;
+          if (archivedSet.has(id)) continue;
+          const { category } = deriveRow({ ...row, id }, { archivedSet, statuses, outcomeSessions: outcomes.sessions });
+          if (category === 'completedUnread') tally.green += 1;
+          else if (category === 'interruptedUnread' || category === 'failedUnread') tally.red += 1;
+          else if (category === 'waiting') tally.amber += 1;
+        }
+        return tally;
+      }, [list, statuses, outcomes, archivedSet]);
+
+      const lit = {
+        red: counts.red > 0 ? 'var(--dsw-alias-state-error-primary,#e5484d)' : null,
+        amber: counts.amber > 0 ? 'var(--dsw-alias-state-warn-primary,#f5a524)' : null,
+        green: counts.green > 0 ? 'var(--dsw-alias-state-success-primary,#30a46c)' : null,
+      };
+      const anyLit = lit.red !== null || lit.amber !== null || lit.green !== null;
+      const label = anyLit
+        ? format(t('iconSome'), { c: counts.green, f: counts.red, w: counts.amber })
+        : t('iconNone');
+      return h('span', {
+        title: label,
+        style: { display: 'inline-flex', lineHeight: 0, color: 'currentColor' },
+      }, h('svg', {
+        width: size, height: size, viewBox: '0 0 20 20', fill: 'none',
+        role: 'img', 'aria-label': label,
+      },
+        h('rect', { x: 5.5, y: 1.5, width: 9, height: 17, rx: 4.5, stroke: 'currentColor', strokeWidth: 1.4 }),
+        h('circle', {
+          cx: 10, cy: 5, r: 2.5,
+          fill: lit.red === null ? 'none' : lit.red,
+          stroke: lit.red === null ? 'currentColor' : 'none',
+          strokeWidth: lit.red === null ? 1 : 0,
+        }),
+        h('circle', {
+          cx: 10, cy: 10, r: 2.5,
+          fill: lit.amber === null ? 'none' : lit.amber,
+          stroke: lit.amber === null ? 'currentColor' : 'none',
+          strokeWidth: lit.amber === null ? 1 : 0,
+        }),
+        h('circle', {
+          cx: 10, cy: 15, r: 2.5,
+          fill: lit.green === null ? 'none' : lit.green,
+          stroke: lit.green === null ? 'currentColor' : 'none',
+          strokeWidth: lit.green === null ? 1 : 0,
+        }),
+      ));
     }
 
-    /**
-     * Sort group key, applied in ascending order:
-     *   0 — completed unread (completionUnread and not running), regardless of archived state;
-     *   1 — currently running;
-     *   2 — completed-read / idle rows that are NOT archived (includes completed-failed
-     *       rows whose completionUnread is false);
-     *   3 — completed-read / idle rows that ARE archived.
-     * Rows within one group sort by updatedAt, newest first. Unarchived groups as a
-     * whole precede the archived group; archived rows never interleave with live ones.
-     */
-    function groupOf(row) {
-      const unread = !row.running && row.status !== undefined && row.status.completionUnread === true;
-      if (unread) return 0;
-      if (row.running) return 1;
-      return row.archived ? 3 : 2;
+    /** Error boundary: shells without the merged hooks degrade to the unlit
+     *  monochrome glyph instead of breaking the sidebar. */
+    class TrafficLightBoundary extends React.Component {
+      constructor(props) {
+        super(props);
+        this.state = { failed: false };
+      }
+      static getDerivedStateFromError() { return { failed: true }; }
+      componentDidCatch(error) { console.error('[session-overview] sidebar icon failed', error); }
+      render() {
+        if (this.state.failed) return h(TrafficLightSvg, { size: this.props.size || 20, lit: { red: null, amber: null, green: null } });
+        return h(TrafficLightIconInner, this.props);
+      }
     }
 
-    /**
-     * Filter category key. Unlike the sort grouping, archived rows ALWAYS land in
-     * the 'archived' category — an archived-unread session is not part of
-     * 'unread', so unchecking 'archived' hides it even when 'unread' is checked.
-     *   unread   — completed unread (completionUnread, not running, not archived);
-     *   running  — currently running sessions;
-     *   read     — completed read/idle (or failed-but-read), not archived;
-     *   archived — every archived session, read or unread.
-     */
-    function categoryOf(row) {
-      if (row.archived) return 'archived';
-      if (row.running) return 'running';
-      if (row.status !== undefined && row.status.completionUnread === true) return 'unread';
-      return 'read';
+    function SessionsPanelIcon(props) {
+      return h(TrafficLightBoundary, props);
     }
+
+    function statusOf(category, running, t) {
+      switch (category) {
+        case 'waiting': return { state: 'waiting', label: t('statusWaiting') };
+        case 'interruptedUnread': return { state: 'interrupted', label: t('statusInterrupted') };
+        case 'failedUnread': return { state: 'failed', label: t('statusFailed') };
+        case 'completedUnread': return { state: 'unread', label: t('statusUnread') };
+        case 'running': return { state: 'running', label: t('statusRunning') };
+        default: return { state: 'idle', label: t('statusIdle') };
+      }
+    }
+
+    const FILTER_KEYS = ['unread', 'interrupted', 'failed', 'waiting', 'running', 'read', 'archived'];
+    const FILTER_LABEL_KEYS = {
+      unread: 'filterUnread',
+      interrupted: 'filterInterrupted',
+      failed: 'filterFailed',
+      waiting: 'filterWaiting',
+      running: 'filterRunning',
+      read: 'filterRead',
+      archived: 'filterArchived',
+    };
+    const CATEGORY_TO_FILTER = {
+      completedUnread: 'unread',
+      interruptedUnread: 'interrupted',
+      failedUnread: 'failed',
+      waiting: 'waiting',
+      running: 'running',
+      read: 'read',
+      archived: 'archived',
+    };
 
     const INITIAL_ROWS = 100;
     const ROWS_PER_PAGE = 200;
 
     function SessionsPage(props) {
       const t = props.t;
-      // Framework-provided root standard hooks: the sessions list, the unified
-      // session status table, and this panel's own injected workspace hook.
-      const list = props.useSessions((state) => state);
-      const statuses = props.useSessionStatus((table) => table);
-      const workspaces = props.useWorkspaces((state) => state);
+      const list = useSafeHook(props.useSessions, EMPTY_LIST);
+      const statuses = useSafeHook(props.useSessionStatus, EMPTY_MAP);
+      const workspaces = useSafeHook(props.useWorkspaces, EMPTY_WS);
+      const outcomes = useOutcomeStore();
       const [now, setNow] = React.useState(() => Date.now());
-      // Session-only filter state: which categories of sessions are listed.
-      // Deliberately not persisted — a transient inspection filter, not a user
-      // setting. Default: only completed-unread sessions are shown.
+      // Session-only filter state. Default: every unread category is selected
+      // (including interrupted, failed and waiting) so a Host restart never
+      // hides a session that needs attention.
       const [filters, setFilters] = React.useState({
         unread: true,
+        interrupted: true,
+        failed: true,
+        waiting: true,
         running: false,
         read: false,
         archived: false,
       });
-      // Subagent sessions are hidden by default so the board only lists main
-      // (user-facing) sessions. The dropdown exposes a toggle to include them.
       const [showSubagents, setShowSubagents] = React.useState(false);
       const [filterOpen, setFilterOpen] = React.useState(false);
       const filterRef = React.useRef(null);
-      // Incremental rendering: long lists (archived/read can reach thousands) are
-      // first rendered up to this many rows; a "show more" button appends more.
       const [renderCount, setRenderCount] = React.useState(INITIAL_ROWS);
 
       const toggleFilter = (key) => {
@@ -231,17 +696,15 @@ window.__ModuleLoader__.load({
         setRenderCount(INITIAL_ROWS);
       };
 
-      // Refresh the Host session list when this page mounts (opening the panel
-      // remounts it) and tick the relative timestamps once a minute.
       React.useEffect(() => {
         if (typeof props.refresh === 'function') {
           props.refresh().catch(() => {});
         }
+        void outcomeStore.refresh();
         const timer = setInterval(() => setNow(Date.now()), 60000);
         return () => clearInterval(timer);
       }, []);
 
-      // Close the display-options dropdown on outside click or Escape.
       React.useEffect(() => {
         if (!filterOpen) return undefined;
         const onDown = (event) => {
@@ -259,7 +722,7 @@ window.__ModuleLoader__.load({
       }, [filterOpen]);
 
       const rows = React.useMemo(() => {
-        const archived = new Set(workspaces.archivedSessionIds || []);
+        const archivedSet = new Set(workspaces.archivedSessionIds || []);
         const byWorkspace = new Map();
         for (const ws of workspaces.items || []) {
           for (const id of ws.sessionIds || []) byWorkspace.set(id, ws);
@@ -270,54 +733,48 @@ window.__ModuleLoader__.load({
           if (row === undefined) continue;
           // Blank placeholders are unsent drafts, not sessions worth dashboarding.
           if (row.blank === true) continue;
-          // Subagent sessions (origin === 'subagent') are filtered out unless
-          // the user explicitly enables them in display options.
           const isSubagent = row.origin === 'subagent';
           if (isSubagent && !showSubagents) continue;
-          const isArchived = archived.has(id);
-          const st = statuses.get(id);
-          const running = row.running === true;
           const ws = byWorkspace.get(id);
+          const { input, category } = deriveRow(
+            { ...row, id },
+            { archivedSet, statuses, outcomeSessions: outcomes.sessions },
+          );
           const item = {
             id,
             title: row.displayTitle || row.title || String(id),
             workspaceTitle: ws ? ws.title : (row.cwd || ''),
             updatedAt: row.updatedAt || 0,
-            // The SessionSummary list-row contract (dsh-api-session-controller
-            // lib/types/client/sessions/service.d.ts) carries NO creation-time
-            // field: createdAt exists only on SessionWireHeader of an opened
-            // session, and no merged SessionProjectionMap entry supplies it in
-            // summary payloads. This runtime probe survives a future host update
-            // that adds one; until then the Created column renders '-'.
+            // The SessionSummary list-row contract carries no creation time;
+            // the probe survives a future host update that adds one.
             createdAt: typeof row.createdAt === 'number' ? row.createdAt : 0,
-            running,
-            archived: isArchived,
+            running: row.running === true,
+            archived: input.archived,
             subagent: isSubagent,
-            status: st,
+            category,
           };
-          item.category = categoryOf(item);
           items.push(item);
         }
         items.sort((a, b) => {
-          const ga = groupOf(a);
-          const gb = groupOf(b);
+          const ga = groupOfCategory(a.category, a.running, a.archived);
+          const gb = groupOfCategory(b.category, b.running, b.archived);
           if (ga !== gb) return ga - gb;
           return b.updatedAt - a.updatedAt;
         });
         return items;
-      }, [list, workspaces, statuses, showSubagents]);
+      }, [list, workspaces, statuses, outcomes, showSubagents]);
 
       const loading = list.phase !== 'ready' && rows.length === 0;
 
-      // Category filter: a row is listed when its category is checked. With
-      // nothing checked at all, an explicit empty-state hint replaces the table.
-      const noneSelected = !filters.unread && !filters.running && !filters.read && !filters.archived;
-      const filteredRows = rows.filter((row) => filters[row.category] === true);
+      const noneSelected = FILTER_KEYS.every((key) => filters[key] !== true);
+      const filteredRows = rows.filter((row) => filters[CATEGORY_TO_FILTER[row.category]] === true);
       const visibleRows = filteredRows.slice(0, renderCount);
       const remaining = filteredRows.length - visibleRows.length;
 
-      const unreadTotal = rows.reduce(
-        (count, row) => count + (!row.running && row.status !== undefined && row.status.completionUnread ? 1 : 0), 0);
+      const unreadTotal = rows.reduce((count, row) => count + (row.category === 'completedUnread' ? 1 : 0), 0);
+      const abnormalTotal = rows.reduce((count, row) =>
+        count + (row.category === 'interruptedUnread' || row.category === 'failedUnread' ? 1 : 0), 0);
+      const waitingTotal = rows.reduce((count, row) => count + (row.category === 'waiting' ? 1 : 0), 0);
 
       if (loading) {
         return h('div', { className: 'sd-page' },
@@ -337,6 +794,12 @@ window.__ModuleLoader__.load({
           unreadTotal > 0
             ? h('span', { 'data-tone': 'unread' }, format(t('unreadCount'), { n: unreadTotal }))
             : null,
+          abnormalTotal > 0
+            ? h('span', { 'data-tone': 'abnormal' }, format(t('abnormalCount'), { n: abnormalTotal }))
+            : null,
+          waitingTotal > 0
+            ? h('span', { 'data-tone': 'waiting' }, format(t('waitingCount'), { n: waitingTotal }))
+            : null,
         ),
         h('div', { className: 'sd-filterbar', ref: filterRef },
           h('button', {
@@ -351,38 +814,14 @@ window.__ModuleLoader__.load({
           ),
           filterOpen
             ? h('div', { className: 'sd-filtermenu', role: 'group', 'aria-label': t('filterOptions') },
-                h('label', { className: 'sd-toggle', key: 'unread' },
+                FILTER_KEYS.map((key) => h('label', { className: 'sd-toggle', key },
                   h('input', {
                     type: 'checkbox',
-                    checked: filters.unread,
-                    onChange: () => toggleFilter('unread'),
+                    checked: filters[key],
+                    onChange: () => toggleFilter(key),
                   }),
-                  h('span', null, t('filterUnread')),
-                ),
-                h('label', { className: 'sd-toggle', key: 'running' },
-                  h('input', {
-                    type: 'checkbox',
-                    checked: filters.running,
-                    onChange: () => toggleFilter('running'),
-                  }),
-                  h('span', null, t('filterRunning')),
-                ),
-                h('label', { className: 'sd-toggle', key: 'read' },
-                  h('input', {
-                    type: 'checkbox',
-                    checked: filters.read,
-                    onChange: () => toggleFilter('read'),
-                  }),
-                  h('span', null, t('filterRead')),
-                ),
-                h('label', { className: 'sd-toggle', key: 'archived' },
-                  h('input', {
-                    type: 'checkbox',
-                    checked: filters.archived,
-                    onChange: () => toggleFilter('archived'),
-                  }),
-                  h('span', null, t('filterArchived')),
-                ),
+                  h('span', null, t(FILTER_LABEL_KEYS[key])),
+                )),
                 h('div', { className: 'sd-filterseq' }),
                 h('label', { className: 'sd-toggle', key: 'subagents' },
                   h('input', {
@@ -410,13 +849,21 @@ window.__ModuleLoader__.load({
                   h('th', null, t('colUpdated')),
                 )),
                 h('tbody', null, visibleRows.map((row) => {
-                  const st = statusOf(row.running, row.status, t);
-                  const unread = !row.running && row.status !== undefined && row.status.completionUnread === true;
+                  const st = statusOf(row.category, row.running, t);
+                  const unread = categoryIsUnread(row.category);
+                  const dotColor = st.state === 'interrupted' || st.state === 'failed'
+                    ? 'var(--dsw-alias-state-error-primary)'
+                    : st.state === 'waiting'
+                      ? 'var(--dsw-alias-state-warn-primary)'
+                      : st.state === 'unread'
+                        ? 'var(--dsw-alias-state-success-primary,var(--dsw-alias-state-business-primary))'
+                        : 'var(--dsw-alias-state-business-primary)';
                   return h('tr', {
                     key: row.id,
                     className: 'sd-row',
                     'data-unread': unread || undefined,
                     'data-archived': row.archived || undefined,
+                    style: unread ? { '--sd-row-dot': dotColor } : undefined,
                     tabIndex: 0,
                     'aria-label': `${t('open')}: ${row.title}`,
                     onClick: () => { props.openSession(row.id); },
@@ -486,7 +933,12 @@ window.__ModuleLoader__.load({
           order: 30,
           label: () => t('panel'),
           locale: NS,
+          inject: () => ({ t }),
         }, SessionsPanelIcon)), 'session-dashboard: sidebar entry');
+
+        // Automatic outcome acknowledgement for the session in the main view.
+        ctx.effect(() => installOutcomeAcknowledgements(ctx, ctx.sessions && ctx.sessions.list),
+          'session-dashboard: outcome acknowledgements');
       },
     };
   },

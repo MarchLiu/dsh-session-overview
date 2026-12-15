@@ -1,6 +1,6 @@
 {
   "name": "@mars.liu/dsh-session-overview",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "publishConfig": {
     "access": "public"
   },
@@ -16,6 +16,7 @@
   "files": [
     "index.js",
     "client.js",
+    "lib",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
@@ -39,7 +40,7 @@
       ]
     }
   },
-  "description": "DSH plugin: a sidebar session dashboard listing sessions by state, with unread-first filtering, archived grouping and subagent hiding.",
+  "description": "DSH plugin: a sidebar session dashboard listing sessions by state — completed/interrupted/failed unread and waiting-for-input categories, persisted turn outcomes surviving host restarts, and a traffic-light sidebar lamp.",
   "keywords": [
     "dsh",
     "deepseek-harness",
@@ -52,5 +53,8 @@
     "type": "git",
     "url": "https://github.com/MarchLiu/dsh-session-overview.git"
   },
-  "homepage": "https://github.com/MarchLiu/dsh-session-overview#readme"
+  "homepage": "https://github.com/MarchLiu/dsh-session-overview#readme",
+  "scripts": {
+    "test": "node --test tests/"
+  }
 }
