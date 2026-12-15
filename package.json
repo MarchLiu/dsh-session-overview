@@ -1,7 +1,9 @@
 {
-  "name": "@dsh-local/view-33394e6f-ede6-4965-a369-7c08158d4cfe",
+  "name": "@mars.liu/dsh-session-overview",
   "version": "1.0.0",
-  "private": true,
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "index.js",
   "exports": {

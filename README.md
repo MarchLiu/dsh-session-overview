@@ -34,15 +34,21 @@ icon.svg           入口图标
 
 ## 安装
 
-作为 DSH 个性化页面插件安装在 web profile：
+从 npm 安装（公开包 `@mars.liu/dsh-session-overview`），作为 DSH 个性化页面插件装入 web profile：
 
 ```bash
-# 在 profile 的 package.json 中增加 link 依赖，并在启用列表中加上包名
-# 或在 profile 目录执行：
+dsh plugin --profile web add @mars.liu/dsh-session-overview
+```
+
+本地开发时可改用 link 指向仓库：
+
+```bash
 dsh plugin --profile web add link:/Users/mars/jobs/dsh-session-overview
 ```
 
-> 当前的安装方式：`~/.dsh/profiles/web/created-plugins/<id>` 是指向本仓库的符号链接，`~/.dsh/profiles/web/package.json` 以 `@dsh-local/view-…` 链接该目录。修改 `client.js` 后刷新浏览器页面即可生效（若运行着 `pnpm run dev:web` 则可免刷新）。
+安装后还需把包名加入 web profile `package.json` 的 `dsh.profile.bundles` 启用列表，并重启 DSH Web。
+
+> 当前的安装方式：web profile 以 `link:/Users/mars/jobs/dsh-session-overview` 链接本仓库（包名 `@mars.liu/dsh-session-overview`）。修改 `client.js` 后刷新浏览器页面即可生效（若运行着 `pnpm run dev:web` 则可免刷新）。
 
 ## 开发提示
 

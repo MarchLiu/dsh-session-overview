@@ -1,11 +1,11 @@
 window.__ModuleLoader__.load({
-  id: '@dsh-local/view-33394e6f-ede6-4965-a369-7c08158d4cfe',
+  id: '@mars.liu/dsh-session-overview',
   factory(require) {
     const React = require('react');
     const h = React.createElement;
 
     const NS = 'sessionDashboard';
-    const PANEL_ID = '@dsh-local/view-33394e6f-ede6-4965-a369-7c08158d4cfe:sessions';
+    const PANEL_ID = '@mars.liu/dsh-session-overview:sessions';
 
     const zh = {
       panel: '会话总览',
