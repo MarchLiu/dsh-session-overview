@@ -5,9 +5,10 @@
 ## 功能
 
 - 列表列：会话标题、所属工作区（未归属时显示工作目录）、状态、创建时间（占位 `-`）、最后更新（相对时间，每分钟刷新）。
-- 顶部汇总当前过滤后的会话数量，以及「已完成未读」「中断/失败未读」「等待交互」三类的全量计数。
+- 顶部汇总当前过滤后的会话数量，以及「已完成未读」「中断/失败未读」「等待交互」三类的全量计数——运行中会话不进任何计数。
 - 状态：运行中 / 空闲 / 已完成未读（绿）/ 中断未读（红）/ 失败未读（红）/ 等待交互（黄）。
 - 已归档会话半透明显示并带「已归档」标签；归档会话只进已归档分类。
+- 表格按状态分节：「正在运行的会话」单独成组，夹在「已停止的未读会话」与「已停止的已读会话」之间；运行中行不加粗、不带未读圆点、不进红绿灯。
 
 ## 持久化的中断/失败追踪
 
@@ -30,14 +31,14 @@ Host 半端监听每个会话的 turn 生命周期，把最近一次 turn 的结
 | 中断未读 | ✅ | 持久 outcome 为 interrupted 未确认，或崩溃遗留 open turn |
 | 失败未读 | ✅ | 持久 outcome 为 failed 未确认，或原生完成失败未读 |
 | 等待交互 | ✅ | 存在待处理交互请求（视为未读） |
-| 未完成 | ⬜ | 正在执行（running） |
+| 正在运行的会话 | ✅ | 正在执行（running）——单列分组展示，**不计入未读提醒** |
 | 已完成已读 | ⬜ | 非运行、已读或空闲、未归档 |
 | 已完成已归档 | ⬜ | 任意已归档会话（归档未读只归此类） |
 | 显示子代理会话 | ⬜ | 默认隐藏 `origin === 'subagent'` 的子代理会话 |
 
 - 行满足任一勾选类别即显示；全部不勾选时显示「请至少勾选一个类别」。
-- 排序分组：等待交互 → 中断/失败未读 → 已完成未读 → 正在执行 → 已完成已读 → 已归档，组内按 `updatedAt` 从新到旧。
-- 分页渲染：初始 100 行，底部「显示更多」每次追加 200 行；切换勾选项重置分页。
+- 表格按状态分节渲染（节标题带计数）：等待交互 → 中断/失败未读 → 已停止的未读会话 → **正在运行的会话** → 已停止的已读会话 → 已归档会话——「正在运行的会话」正好夹在已停止的未读与已读两组之间，组内按 `updatedAt` 从新到旧；分节顺序直接跟随排序分组，无第二份手工顺序。
+- 分页渲染：初始 100 行，底部「显示更多」每次追加 200 行；切换勾选项重置分页。分页跨组连续计数，每个可见组的分节标题始终与其首行一起出现。
 
 ## 数据与交互
 
@@ -49,6 +50,6 @@ Host 半端监听每个会话的 turn 生命周期，把最近一次 turn 的结
 
 ---
 
-Adds a **traffic-light Sessions entry** to the global left sidebar: green lamp for completed unread, red for interrupted/failed unread, amber for sessions waiting for input — several may be lit at once, and the glyph stays monochrome while nothing is unread. The dashboard page lists sessions with workspace, status, last update, and created-time placeholder; filters live under a **Display options** dropdown (all unread categories selected by default, plus in-progress, completed read, archived, and an opt-in for subagent sessions). Rows are grouped waiting → interrupted/failed unread → completed unread → running → read → archived, sorted by last update within groups, rendered in pages of 100/200 rows.
+Adds a **traffic-light Sessions entry** to the global left sidebar: green lamp for completed unread, red for interrupted/failed unread, amber for sessions waiting for input — several may be lit at once, and the glyph stays monochrome while nothing is unread. The dashboard page lists sessions with workspace, status, last update, and created-time placeholder; filters live under a **Display options** dropdown (all unread categories plus running sessions selected by default, completed read/archived and an opt-in for subagent sessions). Rows are rendered in labelled sections: waiting → interrupted/failed unread → **stopped unread sessions** → **running sessions** → **stopped read sessions** → archived — the running group sits exactly between the stopped unread and stopped read groups yet never counts towards unread reminders, badges or the lamp. Sections are sorted by last update within groups, rendered in pages of 100/200 rows.
 
 The Host half persists every session's latest turn outcome (`running/completed/interrupted/failed`) under `$DSH_HOME/storages/dsh-session-overview/state.json`, so interrupted and failed sessions survive a Host restart, crash-orphaned turns are recognized through the `turnBoundary` projection fallback, and opening a session acknowledges its abnormal record. The browser reads and acknowledges through the same-origin `/session-overview/state` routes and degrades silently to native reading state when the routes are unavailable.

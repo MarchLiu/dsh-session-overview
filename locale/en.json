@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Session overview",
-    "description": "Adds a traffic-light sidebar entry opening a session dashboard: unarchived sessions grouped by completed/interrupted/failed unread and waiting-for-input, with host-persisted turn outcomes that survive restarts.",
+    "description": "Adds a traffic-light sidebar entry opening a session dashboard: sessions rendered in labelled sections (waiting/interrupted-failed unread/stopped unread/running/stopped read/archived), with running sessions in their own group between the stopped unread and read groups yet never counting towards unread reminders; host-persisted turn outcomes survive restarts.",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -9,6 +9,7 @@ import {
   categoryIsUnread,
   outcomeNeedsAck,
   groupOfCategory,
+  groupKeyOf,
 } from '../lib/session-derive.mjs'
 
 // ── turn/end reason classification ───────────────────────────────────────────
@@ -263,4 +264,56 @@ test('group ordering puts attention-needing categories first, archived last', ()
   for (let i = 1; i < order.length; i += 1) {
     assert.ok(order[i] > order[i - 1], `group ${i} should sort after group ${i - 1}`)
   }
+})
+
+// ── acceptance: running group placement and unread exclusion ────────────────
+
+test('the running section sorts exactly between the stopped unread and stopped read sections', () => {
+  // Stopped-unread sections: interrupted/failed (shared rank) and completed.
+  const unreadRanks = [
+    groupOfCategory('interruptedUnread', false, false),
+    groupOfCategory('failedUnread', false, false),
+    groupOfCategory('completedUnread', false, false),
+  ]
+  const runningRank = groupOfCategory('running', true, false)
+  const readRank = groupOfCategory('read', false, false)
+  const archivedRank = groupOfCategory('archived', false, true)
+  for (const rank of unreadRanks) {
+    assert.ok(runningRank > rank, 'running must sort after every stopped-unread group')
+  }
+  assert.ok(runningRank < readRank, 'running must sort before stopped read sessions')
+  assert.ok(runningRank < archivedRank, 'running must sort before archived sessions')
+})
+
+test('groupKeyOf maps categories onto the visual sections in sort-contiguous order', () => {
+  assert.equal(groupKeyOf('waiting'), 'waiting')
+  assert.equal(groupKeyOf('interruptedUnread'), 'abnormal')
+  assert.equal(groupKeyOf('failedUnread'), 'abnormal')
+  assert.equal(groupKeyOf('completedUnread'), 'unread')
+  assert.equal(groupKeyOf('running'), 'running')
+  assert.equal(groupKeyOf('read'), 'read')
+  assert.equal(groupKeyOf('archived'), 'archived')
+  // Contiguity: categories sharing a sort rank must share a section key, and
+  // distinct section keys must not interleave (a later rank never maps back
+  // to an earlier section).
+  const sequence = ['waiting', 'interruptedUnread', 'failedUnread', 'completedUnread', 'running', 'read', 'archived']
+  const keys = sequence.map((category) => groupKeyOf(category))
+  const seen = new Set()
+  for (let i = 0; i < keys.length; i += 1) {
+    if (i > 0 && keys[i] !== keys[i - 1]) {
+      assert.equal(seen.has(keys[i]), false, `section ${keys[i]} reappears — groups would interleave`)
+    }
+    seen.add(keys[i])
+  }
+})
+
+test('the running category never counts as unread for summaries, badges or the lamp', () => {
+  assert.equal(categoryIsUnread('running'), false)
+  // And a genuinely running session derives to the running category even with
+  // an open turn or a persisted running outcome — so it cannot light the lamp.
+  assert.equal(deriveCategory({ ...base, running: true }), 'running')
+  assert.equal(deriveCategory({
+    ...base, running: true, openTurn: true,
+    outcome: { turn: 1, kind: 'running', seq: 1, at: 1 },
+  }), 'running')
 })

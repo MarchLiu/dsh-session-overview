@@ -23,9 +23,15 @@ window.__ModuleLoader__.load({
       filterInterrupted: '中断未读',
       filterFailed: '失败未读',
       filterWaiting: '等待交互',
-      filterRunning: '未完成',
+      filterRunning: '正在运行的会话',
       filterRead: '已完成已读',
       filterArchived: '已完成已归档',
+      groupWaiting: '等待交互',
+      groupAbnormal: '中断/失败未读',
+      groupUnread: '已停止的未读会话',
+      groupRunning: '正在运行的会话',
+      groupRead: '已停止的已读会话',
+      groupArchived: '已归档会话',
       filterOptions: '显示选项',
       filterSubagents: '显示子代理会话',
       subagentTag: '子代理',
@@ -67,9 +73,15 @@ window.__ModuleLoader__.load({
       filterInterrupted: 'Interrupted unread',
       filterFailed: 'Failed unread',
       filterWaiting: 'Waiting for input',
-      filterRunning: 'In progress',
+      filterRunning: 'Running sessions',
       filterRead: 'Completed read',
       filterArchived: 'Archived',
+      groupWaiting: 'Waiting for input',
+      groupAbnormal: 'Interrupted/failed unread',
+      groupUnread: 'Stopped unread sessions',
+      groupRunning: 'Running sessions',
+      groupRead: 'Stopped read sessions',
+      groupArchived: 'Archived sessions',
       filterOptions: 'Display options',
       filterSubagents: 'Show subagent sessions',
       subagentTag: 'Subagent',
@@ -300,6 +312,29 @@ window.__ModuleLoader__.load({
         default: return archived === true ? 5 : 4
       }
     }
+
+    /**
+     * Visual section key of one row on the dashboard. Rows are sorted by
+     * groupOfCategory rank, so identical section keys are contiguous; the client
+     * emits a section header whenever the key changes. Because the running sort
+     * group (3) sits between completedUnread (2) and read (4), the running
+     * section lands exactly between the stopped-unread sections above and the
+     * stopped-read section below — and unlike those unread sections it never
+     * feeds unread reminders, badges or the sidebar lamp.
+     *
+     * Keys: waiting | abnormal | unread | running | read | archived.
+     */
+    function groupKeyOf(category) {
+      switch (category) {
+        case 'waiting': return 'waiting'
+        case 'interruptedUnread':
+        case 'failedUnread': return 'abnormal'
+        case 'completedUnread': return 'unread'
+        case 'running': return 'running'
+        case 'archived': return 'archived'
+        default: return 'read'
+      }
+    }
     // ==SHARED-LOGIC-END==
 
     // ── Outcome store: shared polling copy of the Host-persisted turn outcomes.
@@ -491,7 +526,7 @@ window.__ModuleLoader__.load({
 @media (hover:hover){.sd-filterbtn:hover{background:var(--dsw-alias-interactive-bg-hover)}}
 .sd-filterbtn:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px}
 .sd-caret{font-size:10px;line-height:1;color:var(--dsw-alias-label-tertiary)}
-.sd-filtermenu{position:absolute;top:100%;left:28px;z-index:20;margin-top:4px;min-width:220px;padding:8px 10px;border:.5px solid var(--dsw-alias-border-l3);border-radius:8px;background:var(--dsw-alias-bg-elevated);box-shadow:0 8px 24px rgba(0,0,0,.14);display:flex;flex-direction:column;gap:4px}
+.sd-filtermenu{position:absolute;top:100%;left:28px;z-index:20;margin-top:4px;min-width:220px;padding:8px 10px;border:.5px solid var(--dsw-alias-border-l3);border-radius:8px;background:var(--dsw-alias-bg-layer-1,var(--dsw-alias-bg-base,#fff));box-shadow:0 8px 24px rgba(0,0,0,.14);display:flex;flex-direction:column;gap:4px}
 .sd-filtermenu .sd-toggle{padding:4px 2px}
 .sd-filterseq{height:.5px;margin:4px 0;background:var(--dsw-alias-border-l3)}
 .sd-toggle{display:inline-flex;align-items:center;gap:6px;cursor:pointer;user-select:none;color:var(--dsw-alias-label-secondary);font-size:13px;line-height:18px}
@@ -506,6 +541,9 @@ window.__ModuleLoader__.load({
 .sd-row[data-unread=true] .sd-title{font-weight:600}
 .sd-row[data-unread=true] .sd-title-cell::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--sd-row-dot,var(--dsw-alias-state-business-primary));margin-right:8px;vertical-align:1px}
 .sd-row[data-archived=true]{opacity:.55}
+.sd-grouphead td{padding:14px 10px 4px;border-bottom:none;color:var(--dsw-alias-label-tertiary);font-size:12px;font-weight:600;line-height:16px;letter-spacing:.02em}
+.sd-grouphead .sd-groupname{display:inline-flex;align-items:center;gap:6px}
+.sd-grouphead .sd-groupcount{font-weight:400}
 .sd-title{color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
 .sd-archived-tag{display:inline-block;margin-left:6px;padding:0 5px;border-radius:4px;background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:16px;font-weight:400;vertical-align:1px}
 .sd-subagent-tag{display:inline-block;margin-left:6px;padding:0 5px;border-radius:4px;background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:16px;font-weight:400;vertical-align:1px}
@@ -660,6 +698,75 @@ window.__ModuleLoader__.load({
       archived: 'archived',
     };
 
+    // Visual section grouping of the dashboard table. Sections are built in
+    // encounter order from the already-sorted row stream, so their order is
+    // exactly the sort order of groupOfCategory: waiting first, then the
+    // stopped-unread groups (interrupted/failed, then completed), then the
+    // running group sandwiched before the stopped-read group, archived last.
+    // Running rows are listed here but — unlike the unread groups — never
+    // count towards unread reminders, badges or the sidebar lamp
+    // (see categoryIsUnread).
+    const GROUP_LABEL_KEYS = {
+      waiting: 'groupWaiting',
+      abnormal: 'groupAbnormal',
+      unread: 'groupUnread',
+      running: 'groupRunning',
+      read: 'groupRead',
+      archived: 'groupArchived',
+    };
+    const GROUP_DOT_STATES = {
+      waiting: 'waiting',
+      abnormal: 'interrupted',
+      unread: 'unread',
+      running: 'running',
+      read: 'idle',
+      archived: 'idle',
+    };
+
+    // groupKeyOf lives in the shared logic block above (lib/session-derive.mjs).
+
+    function renderSessionRow(row, now, t, openSession) {
+      const st = statusOf(row.category, row.running, t);
+      const unread = categoryIsUnread(row.category);
+      const dotColor = st.state === 'interrupted' || st.state === 'failed'
+        ? 'var(--dsw-alias-state-error-primary)'
+        : st.state === 'waiting'
+          ? 'var(--dsw-alias-state-warn-primary)'
+          : st.state === 'unread'
+            ? 'var(--dsw-alias-state-success-primary,var(--dsw-alias-state-business-primary))'
+            : 'var(--dsw-alias-state-business-primary)';
+      return h('tr', {
+        key: row.id,
+        className: 'sd-row',
+        'data-unread': unread || undefined,
+        'data-archived': row.archived || undefined,
+        style: unread ? { '--sd-row-dot': dotColor } : undefined,
+        tabIndex: 0,
+        'aria-label': `${t('open')}: ${row.title}`,
+        onClick: () => { openSession(row.id); },
+        onKeyDown: (event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            openSession(row.id);
+          }
+        },
+      },
+        h('td', { className: 'sd-title-cell' },
+          h('span', { className: 'sd-title' }, row.title),
+          row.subagent ? h('span', { className: 'sd-subagent-tag' }, t('subagentTag')) : null,
+          row.archived ? h('span', { className: 'sd-archived-tag' }, t('archivedTag')) : null,
+        ),
+        h('td', null, h('span', { className: 'sd-ws' }, row.workspaceTitle || t('noWorkspace'))),
+        h('td', null, h('span', { className: 'sd-status', 'data-state': st.state },
+          h('span', { className: 'sd-dot', 'data-state': st.state, 'aria-hidden': true }),
+          st.label,
+        )),
+        h('td', null, h('span', { className: 'sd-time' },
+          row.createdAt > 0 ? relativeTime(row.createdAt, now, t) : '-')),
+        h('td', null, h('span', { className: 'sd-time' }, relativeTime(row.updatedAt, now, t))),
+      );
+    }
+
     const INITIAL_ROWS = 100;
     const ROWS_PER_PAGE = 200;
 
@@ -672,13 +779,16 @@ window.__ModuleLoader__.load({
       const [now, setNow] = React.useState(() => Date.now());
       // Session-only filter state. Default: every unread category is selected
       // (including interrupted, failed and waiting) so a Host restart never
-      // hides a session that needs attention.
+      // hides a session that needs attention. Running sessions default to
+      // visible too: they form their own panel group (between the stopped
+      // unread and stopped read groups) but never feed the unread badges or
+      // the sidebar lamp.
       const [filters, setFilters] = React.useState({
         unread: true,
         interrupted: true,
         failed: true,
         waiting: true,
-        running: false,
+        running: true,
         read: false,
         archived: false,
       });
@@ -768,8 +878,38 @@ window.__ModuleLoader__.load({
 
       const noneSelected = FILTER_KEYS.every((key) => filters[key] !== true);
       const filteredRows = rows.filter((row) => filters[CATEGORY_TO_FILTER[row.category]] === true);
-      const visibleRows = filteredRows.slice(0, renderCount);
-      const remaining = filteredRows.length - visibleRows.length;
+
+      // Bucket the filtered rows into their visual sections (already sorted,
+      // so each group is contiguous) and paginate across the group stream:
+      // every visible group keeps its header next to at least one of its rows.
+      const sections = React.useMemo(() => {
+        // Rows are sorted by groupOfCategory rank, so identical group keys are
+        // contiguous. Encounter order therefore preserves the intended group
+        // order without duplicating it in a second hand-maintained list.
+        const result = [];
+        let current = null;
+        for (const row of filteredRows) {
+          const key = groupKeyOf(row.category);
+          if (current === null || current.key !== key) {
+            current = { key, rows: [] };
+            result.push(current);
+          }
+          current.rows.push(row);
+        }
+        return result;
+      }, [filteredRows]);
+
+      const visibleSections = [];
+      let shown = 0;
+      for (const section of sections) {
+        if (shown >= renderCount) break;
+        const take = section.rows.slice(0, renderCount - shown);
+        if (take.length > 0) {
+          visibleSections.push({ key: section.key, rows: take, total: section.rows.length });
+          shown += take.length;
+        }
+      }
+      const remaining = filteredRows.length - shown;
 
       const unreadTotal = rows.reduce((count, row) => count + (row.category === 'completedUnread' ? 1 : 0), 0);
       const abnormalTotal = rows.reduce((count, row) =>
@@ -848,46 +988,21 @@ window.__ModuleLoader__.load({
                   h('th', null, t('colCreated')),
                   h('th', null, t('colUpdated')),
                 )),
-                h('tbody', null, visibleRows.map((row) => {
-                  const st = statusOf(row.category, row.running, t);
-                  const unread = categoryIsUnread(row.category);
-                  const dotColor = st.state === 'interrupted' || st.state === 'failed'
-                    ? 'var(--dsw-alias-state-error-primary)'
-                    : st.state === 'waiting'
-                      ? 'var(--dsw-alias-state-warn-primary)'
-                      : st.state === 'unread'
-                        ? 'var(--dsw-alias-state-success-primary,var(--dsw-alias-state-business-primary))'
-                        : 'var(--dsw-alias-state-business-primary)';
-                  return h('tr', {
-                    key: row.id,
-                    className: 'sd-row',
-                    'data-unread': unread || undefined,
-                    'data-archived': row.archived || undefined,
-                    style: unread ? { '--sd-row-dot': dotColor } : undefined,
-                    tabIndex: 0,
-                    'aria-label': `${t('open')}: ${row.title}`,
-                    onClick: () => { props.openSession(row.id); },
-                    onKeyDown: (event) => {
-                      if (event.key === 'Enter' || event.key === ' ') {
-                        event.preventDefault();
-                        props.openSession(row.id);
-                      }
-                    },
-                  },
-                    h('td', { className: 'sd-title-cell' },
-                      h('span', { className: 'sd-title' }, row.title),
-                      row.subagent ? h('span', { className: 'sd-subagent-tag' }, t('subagentTag')) : null,
-                      row.archived ? h('span', { className: 'sd-archived-tag' }, t('archivedTag')) : null,
+                h('tbody', null, visibleSections.flatMap((section) => {
+                  const head = h('tr', { key: `group:${section.key}`, className: 'sd-grouphead' },
+                    h('td', { colSpan: 5 },
+                      h('span', { className: 'sd-groupname' },
+                        h('span', {
+                          className: 'sd-dot',
+                          'data-state': GROUP_DOT_STATES[section.key],
+                          'aria-hidden': true,
+                        }),
+                        t(GROUP_LABEL_KEYS[section.key]),
+                        h('span', { className: 'sd-groupcount' }, `(${section.total})`),
+                      ),
                     ),
-                    h('td', null, h('span', { className: 'sd-ws' }, row.workspaceTitle || t('noWorkspace'))),
-                    h('td', null, h('span', { className: 'sd-status', 'data-state': st.state },
-                      h('span', { className: 'sd-dot', 'data-state': st.state, 'aria-hidden': true }),
-                      st.label,
-                    )),
-                    h('td', null, h('span', { className: 'sd-time' },
-                      row.createdAt > 0 ? relativeTime(row.createdAt, now, t) : '-')),
-                    h('td', null, h('span', { className: 'sd-time' }, relativeTime(row.updatedAt, now, t))),
                   );
+                  return [head, ...section.rows.map((row) => renderSessionRow(row, now, t, props.openSession))];
                 })),
               ),
               remaining > 0
